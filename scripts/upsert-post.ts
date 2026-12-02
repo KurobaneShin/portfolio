@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -18,7 +19,7 @@ async function publish(dir: string) {
   const slug = dir.split("/").pop()!;
   const media = (p?: string) =>
     p ? `${url}/storage/v1/object/public/blog/${p.startsWith("/blog/") ? p.slice(6) : `${slug}/${p}`}` : null;
-  const names = readdirSync(dir).filter((n) => !n.startsWith("."));
+  const names = readdirSync(dir).filter((n) => !n.startsWith(".") && statSync(join(dir, n)).isFile());
 
   const rows = names
     .filter((n) => n.endsWith(".md"))
@@ -46,14 +47,14 @@ async function publish(dir: string) {
     });
   if (!rows.length) throw new Error(`no en.md or ptBR.md in ${dir}`);
 
-  const listed = await client.storage.from("blog").list(slug);
+  const listed = await client.storage.from("blog").list(slug, { limit: 1000 });
   if (listed.error) throw new Error(`list ${slug}: ${listed.error.message}`);
-  const stored = new Map(listed.data.map((o) => [o.name, o.metadata?.size]));
+  const stored = new Map(listed.data.map((o) => [o.name, o.metadata?.eTag]));
   for (const name of names.filter((n) => !n.endsWith(".md"))) {
     const type = types[name.split(".").pop()!.toLowerCase()];
     if (!type) throw new Error(`unsupported media type: ${slug}/${name}`);
     const bytes = readFileSync(join(dir, name));
-    if (stored.get(name) === bytes.length) continue;
+    if (stored.get(name) === `"${createHash("md5").update(bytes).digest("hex")}"`) continue;
     const { error } = await client.storage.from("blog").upload(`${slug}/${name}`, bytes, { upsert: true, contentType: type });
     if (error) throw new Error(`upload ${slug}/${name}: ${error.message}`);
   }
@@ -63,4 +64,16 @@ async function publish(dir: string) {
   console.log(slug, rows.map((r) => `${r.lang} ${r.published_at}`).join(", "));
 }
 
-for (const dir of dirs) await publish(dir);
+const failed: string[] = [];
+for (const dir of dirs) {
+  try {
+    await publish(dir);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error);
+    failed.push(dir);
+  }
+}
+if (failed.length) {
+  console.error(`failed: ${failed.join(", ")}`);
+  process.exit(1);
+}
